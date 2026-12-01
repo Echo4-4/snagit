@@ -14,6 +14,8 @@ Run:
   python snagit.py URL -q 720           one-liner (see: python snagit.py --help)
   python snagit.py -s lofi beats        search YouTube and watch in VLC/mpv
   python snagit.py -s song name -a -f   play the top result as audio only
+  python snagit.py URL --sizes          size of one video at every quality (nothing is downloaded)
+  python snagit.py URL -p --sizes       size of each playlist video, plus totals
   python snagit.py --web                local web interface (opens your browser)
   python snagit.py --web --check        ...straight to the requirements page
   python snagit.py --web --lan          also reachable from a phone on the same Wi-Fi
@@ -23,7 +25,8 @@ Web interface (--web): one box that takes a link or plain text.
                                                    pick 720p or MP3, press Download, and the
                                                    terminal starts it with the usual progress
   type "yung kai blue"                          -> YouTube search results (10 at a time)
-  paste a single video link                     -> one video card (Watch / Audio / Download / MP3)
+  paste a single video link                     -> one video card (sizes at every quality, Watch / Audio / Download / MP3)
+  playlist and queue: "Get sizes" shows the size of each video and the total
   --lan: run `snagit --web --lan`, scan the QR code (or open the address), enter the PIN,
   approve the device in the terminal, then paste links or stream music from Downloads.
 
@@ -34,6 +37,7 @@ Optional (QR code for --lan):
 """
 
 import argparse
+import copy
 import http.cookies
 import http.server
 import hmac
@@ -84,6 +88,7 @@ VERSION = "1.5.0"
 TWITTER = "@JeffreyPeter_"
 QUALITIES = ("360", "480", "720", "1080")
 DEFAULT_QUALITY = "720"
+MP3_KBPS = 192   # bitrate of the MP3 conversion (also used to estimate MP3 sizes)
 VERBOSE = False  # False = clean progress only, True = full yt-dlp output
 # Saves to ~/Downloads/SnagIt (works on Windows, Linux and macOS)
 OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "Downloads", "SnagIt")
@@ -368,13 +373,17 @@ def base_options(playlist, items):
     return opts
 
 
-def video_options(quality, playlist, items):
-    opts = base_options(playlist, items)
+def video_format(quality):
+    """The format choice for a quality. Downloads and size estimates both use it, so they agree."""
     # Sort by closeness to the chosen height instead of a hard cap, so a video
     # that lacks the exact quality falls back to the nearest one instead of failing.
     # "res" is the smaller of width/height, so vertical Shorts get picked correctly.
-    opts["format"] = "bv*+ba/b"
-    opts["format_sort"] = [f"res:{quality}", "ext:mp4:m4a"]
+    return {"format": "bv*+ba/b", "format_sort": [f"res:{quality}", "ext:mp4:m4a"]}
+
+
+def video_options(quality, playlist, items):
+    opts = base_options(playlist, items)
+    opts.update(video_format(quality))
     opts["merge_output_format"] = "mp4"
     return opts
 
@@ -385,7 +394,7 @@ def mp3_options(playlist, items):
     opts["postprocessors"] = [{
         "key": "FFmpegExtractAudio",
         "preferredcodec": "mp3",
-        "preferredquality": "192",
+        "preferredquality": str(MP3_KBPS),
     }]
     return opts
 
@@ -431,7 +440,7 @@ class CleanUI:
             sys.stdout.write("\r" + " " * self._width() + "\r")
             self.bar_active = False
 
-    def _mark_done(self):
+    def _mark_done(self, path=None):
         self._clear_bar()
         print(f"  {self.ok} Saved")
         self.done_count += 1
@@ -439,7 +448,7 @@ class CleanUI:
         if self.current in self.entries:
             self.entries[self.current]["state"] = "done"
         if self.tap:
-            self.tap("saved", None)
+            self.tap("saved", {"path": path})
 
     def finish(self):
         """Closes the last video if nothing else did."""
@@ -530,7 +539,7 @@ class CleanUI:
     def post(self, d):
         if d.get("postprocessor") == "MoveFiles" and d.get("status") == "finished":
             if self.current is not None and self.state is None:
-                self._mark_done()
+                self._mark_done((d.get("info_dict") or {}).get("filepath"))
 
 
 class CleanLogger:
@@ -1564,6 +1573,169 @@ def probe_opts(**extra):
     return opts
 
 
+# ---------- download sizes: one video at every quality, and playlist totals ----------
+
+SIZE_CACHE = {}                               # video url -> (time, result)
+SIZE_TTL, SIZE_CACHE_MAX = 6 * 3600, 3000
+SIZE_LOCK = threading.Lock()
+SIZE_SLOTS = threading.BoundedSemaphore(3)    # at most 3 YouTube lookups at once, however many tabs ask
+VCODEC_ORDER = ("av01", "vp09.02", "vp09", "vp9", "hev", "hvc", "avc", "h264", "vp8", "h263", "theora")
+
+
+def format_bytes(f, duration):
+    """(bytes, estimated?) for one yt-dlp format, or (None, True) when nothing is known."""
+    if f.get("filesize"):
+        return int(f["filesize"]), False
+    if f.get("filesize_approx"):
+        return int(f["filesize_approx"]), True
+    rate = f.get("tbr") or ((f.get("vbr") or 0) + (f.get("abr") or 0))      # kbit/s
+    if rate and duration:
+        return int(rate * 125 * duration), True
+    return None, True
+
+
+def pick_by_hand(formats, quality):
+    """Stand-in for yt-dlp's own choice, only used if asking yt-dlp fails. Same idea as
+    res:QUALITY then mp4: closest height first, then mp4, fps, codec and bitrate."""
+    q = int(quality)
+    rank = lambda c: next((i for i, p in enumerate(VCODEC_ORDER) if (c or "").lower().startswith(p)), len(VCODEC_ORDER))
+
+    def res(f):
+        h = f.get("height") or 0
+        return min(h, f.get("width") or h)
+
+    def key(f):
+        r = res(f)
+        return (r > q, r if r > q else -r, f.get("ext") != "mp4", -(f.get("fps") or 0),
+                rank(f.get("vcodec")), -(f.get("tbr") or 0))
+    vids = [f for f in formats if f.get("vcodec") not in (None, "none") and f.get("height")]
+    if not vids:
+        return []
+    best = min(vids, key=key)
+    if best.get("acodec") not in (None, "none"):
+        return [best]
+    auds = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")]
+    if not auds:
+        return [best]
+    return [best, min(auds, key=lambda f: (f.get("ext") != "m4a", -(f.get("abr") or f.get("tbr") or 0)))]
+
+
+def quality_size(info, formats, quality, duration):
+    """What a download at this quality would be: {"b": bytes or None, "a": estimated?, "h": height}."""
+    chosen = None
+    try:    # let yt-dlp choose exactly like a real download would
+        base = {k: v for k, v in info.items()
+                if not k.startswith("__") and k not in ("requested_formats", "requested_downloads", "requested_subtitles")}
+        with yt_dlp.YoutubeDL(probe_opts(**video_format(quality))) as ydl:
+            done = ydl.process_ie_result(copy.deepcopy(base), download=False)
+        chosen = done.get("requested_formats") or [done]
+    except Exception:
+        chosen = None
+    if not chosen or not any(f.get("filesize") or f.get("filesize_approx") or f.get("tbr") or f.get("vbr")
+                             for f in chosen):
+        chosen = pick_by_hand(formats, quality) or chosen
+    if not chosen:
+        return {"b": None, "a": True, "h": None}
+    parts = [format_bytes(f, duration) for f in chosen]
+    total = None if any(b is None for b, _ in parts) else sum(b for b, _ in parts)
+    height = next((f.get("height") for f in chosen if f.get("vcodec") not in (None, "none") and f.get("height")), None)
+    return {"b": total, "a": any(a for _, a in parts), "h": height}
+
+
+def video_sizes(url):
+    """The size of one video at 360p, 480p, 720p, 1080p and as MP3. Nothing is downloaded."""
+    need_ytdlp()
+    with SIZE_LOCK:
+        hit = SIZE_CACHE.get(url)
+    if hit and time.time() - hit[0] < SIZE_TTL:
+        return hit[1]
+    with SIZE_SLOTS:
+        try:
+            with yt_dlp.YoutubeDL(probe_opts(noplaylist=True, ignore_no_formats_error=True)) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as e:
+            raise ApiError(short_error(e), 502)
+        if not info or not info.get("id"):
+            raise ApiError("Couldn't read that video.", 502)
+        if info.get("live_status") in ("is_live", "is_upcoming"):
+            raise ApiError("Live streams don't have a fixed size.", 422)
+        duration = info.get("duration")
+        formats = [f for f in info.get("formats") or [] if f.get("format_id")]
+        sizes = {q: quality_size(info, formats, q, duration) for q in QUALITIES}
+    sizes["mp3"] = {"b": int(duration * MP3_KBPS * 125) if duration else None, "a": True, "h": None}
+    result = {"id": info["id"], "title": CONTROL_RE.sub(" ", info.get("title") or info["id"]),
+              "duration": duration, "sizes": sizes}
+    with SIZE_LOCK:
+        SIZE_CACHE[url] = (time.time(), result)
+        if len(SIZE_CACHE) > SIZE_CACHE_MAX:
+            for old in sorted(SIZE_CACHE, key=lambda k: SIZE_CACHE[k][0])[:SIZE_CACHE_MAX // 10]:
+                del SIZE_CACHE[old]
+    return result
+
+
+def expand_range(text):
+    """'1-3,8' -> 1, 2, 3, 8"""
+    for part in text.split(","):
+        a, _, b = part.partition("-")
+        yield from range(int(a), int(b or a) + 1)
+
+
+def sizes_main(args):
+    """snagit URL --sizes: print what a download would take, without downloading anything."""
+    if not HAS_YTDLP:
+        sys.exit("yt-dlp is required. Install it: pip install -U \"yt-dlp[default]\"")
+    url = args.url
+    if not url.startswith("http"):
+        sys.exit(f"snagit: '{url}' doesn't look like a valid link")
+    show = lambda r: "n/a" if r["b"] is None else ("~" if r["a"] else " ") + fmt_size(r["b"])
+    label = lambda q, r: ("MP3" if q == "mp3" else f"{q}p") + (f" (closest: {r['h']}p)" if r["h"] and str(r["h"]) != q and q != "mp3" else "")
+    if not args.playlist:
+        if args.range:
+            print("Note: -r/--range only applies with -p/--playlist, ignoring it.\n")
+        try:
+            r = video_sizes(url)
+        except ApiError as e:
+            sys.exit(f"snagit: {e}")
+        print(f"{r['title']}  ({fmt_duration(r['duration'])})")
+        for q, v in r["sizes"].items():
+            print(f"  {label(q, v):<22}{show(v):>11}")
+        return 0
+
+    opts = probe_opts(extract_flat=True, ignoreerrors=True)
+    if args.range:
+        opts["playlist_items"] = args.range
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    entries = list((info or {}).get("entries") or [])
+    if not entries:
+        sys.exit("snagit: couldn't read that playlist (private, deleted, or not a playlist).")
+    pick = "mp3" if args.audio else (args.quality or DEFAULT_QUALITY)
+    pick_label = "MP3" if pick == "mp3" else f"{pick}p"
+    print(f"{info.get('title') or 'Playlist'}: {len(entries)} videos, sizes at {pick_label}\n")
+    sums, est, known, failed = {q: 0 for q in (*QUALITIES, "mp3")}, {}, 0, 0
+    for i, e in zip(expand_range(args.range) if args.range else iter(range(1, len(entries) + 1)), entries):
+        if not e or not e.get("id"):
+            continue
+        title = CONTROL_RE.sub(" ", e.get("title") or e["id"])
+        head = f"[{i}] {title[:58]:<58} "
+        try:
+            r = video_sizes(f"https://www.youtube.com/watch?v={e['id']}")
+        except ApiError as err:
+            failed += 1
+            print(head + f"n/a ({err})")
+            continue
+        print(head + f"{show(r['sizes'][pick]):>11}", flush=True)
+        known += 1
+        for q, v in r["sizes"].items():
+            if v["b"] is not None:
+                sums[q] += v["b"]
+                est[q] = est.get(q, False) or v["a"]
+    print(f"\nTotal for {known} video{'s' if known != 1 else ''}" + (f" ({failed} couldn't be sized)" if failed else ""))
+    for q, v in sums.items():
+        print(f"  {'MP3' if q == 'mp3' else q + 'p':<22}{('~' if est.get(q) else ' ') + fmt_size(v):>11}")
+    return 0
+
+
 def web_search(query, offset):
     """Same yt-dlp extract_flat search SearchSession uses, 10 more results at a time."""
     need_ytdlp()
@@ -1749,12 +1921,14 @@ class Job:
         self.pct, self.speed, self.eta, self.phase = None, "", "", ""
         self.done, self.error, self.note = 0, "", ""
         self.videos, self.vmap, self.cur, self.failed = [], {}, None, 0   # one row per video, like the CLI
+        self.bytes, self.streams = 0, {}   # bytes saved so far; per video, the size of each piece it downloaded
 
     def public(self):
         # while running, send every row; afterwards only the failures when the list is long
         rows = self.videos if self.status == "running" or len(self.videos) <= 100 else \
             [v for v in self.videos if v["s"] == "bad"]
-        return {"videos": [[v["i"], v["t"], v["s"], v["e"]] for v in rows], "failed": self.failed,
+        return {"videos": [[v["i"], v["t"], v["s"], v["e"], v.get("z")] for v in rows], "failed": self.failed,
+                "bytes": self.bytes,
                 "id": self.id, "kind": self.kind, "label": self.label, "quality": self.quality,
                 "status": self.status, "title": self.title, "idx": self.idx, "n": self.n, "pct": self.pct,
                 "speed": self.speed, "eta": self.eta, "phase": self.phase, "done": self.done,
@@ -1879,6 +2053,16 @@ class WebApp:
         print(f"\n[web] Job {job.id}: {job.label}")
         return run(job.url, opts, tap=self.make_tap(job))
 
+    @staticmethod
+    def saved_size(path, pieces):
+        """Size of a finished file: the file itself, else the sum of what was downloaded for it."""
+        try:
+            if path and os.path.isfile(path):
+                return os.path.getsize(path)
+        except OSError:
+            pass
+        return sum((pieces or {}).values()) or None
+
     def make_tap(self, job):
         """Mirrors what the terminal shows onto the web page (and honors Ctrl+C / cancel)."""
         def row(state=None, msg=""):
@@ -1910,9 +2094,14 @@ class WebApp:
                 self.touch()
                 return
             if kind == "saved":
+                size = self.saved_size((d or {}).get("path"), job.streams.pop(job.cur, None))
                 with self.lock:
                     job.done += 1
-                    row("ok")
+                    v = row("ok")
+                    if size:
+                        job.bytes += size
+                        if v is not None:
+                            v["z"] = size
                     job.pct, job.phase = 100, "saved"
                 self.touch()
                 return
@@ -1929,6 +2118,7 @@ class WebApp:
                 if d.get("postprocessor") == "MoveFiles" and d.get("status") == "finished":
                     if VERBOSE:   # without the clean output there are no "saved" events
                         job.done, job.pct, job.phase = job.done + 1, 100, "saved"
+                        job.bytes += self.saved_size((d.get("info_dict") or {}).get("filepath"), None) or 0
                         self.touch()
                 elif d.get("status") == "started":
                     job.phase = "converting"
@@ -1943,6 +2133,8 @@ class WebApp:
             job.n = info.get("n_entries") or info.get("playlist_count") or job.total or job.n
             if d["status"] == "finished":
                 job.phase = "processing"
+                # remember each piece's size, for files that were already there and so never get moved
+                job.streams.setdefault(job.cur, {})[d.get("filename")] = d.get("total_bytes") or d.get("downloaded_bytes") or 0
             else:
                 got = d.get("downloaded_bytes") or 0
                 total = d.get("total_bytes") or d.get("total_bytes_estimate")
@@ -2217,6 +2409,11 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
                 if not url:
                     raise ApiError("Only http/https links are accepted.")
                 return self._json(web_playlist(url, max(1, int(arg("start", "1") or 1))))
+            if path == "/api/sizes":
+                url = safe_http_url(arg("url"))
+                if not url:
+                    raise ApiError("Only http/https links are accepted.")
+                return self._json(video_sizes(url))
             if path == "/api/downloads":
                 return self._json({"files": list_downloads()})
             if path == "/api/check":
@@ -2527,6 +2724,8 @@ def build_parser():
                "  snagit URL -a                  single video as MP3\n"
                "  snagit URL -a -p               whole playlist as MP3\n"
                "  snagit URL -p -v               playlist with full yt-dlp output\n"
+               "  snagit URL --sizes             size of one video at every quality\n"
+               "  snagit URL -p --sizes -q 1080  size of every playlist video at 1080p, plus totals\n"
                "  snagit -s lofi hip hop         search YouTube, browse results, watch\n"
                "  snagit -s lofi -P mpv -q 1080  same, using mpv at 1080p\n"
                "  snagit -s song name -a -f      play the top result as audio only, no list\n"
@@ -2560,6 +2759,9 @@ def build_parser():
                         "(default: last one used, else the first one found)")
     p.add_argument("-T", "--no-thumbs", action="store_true",
                    help="search mode: don't show thumbnails")
+    p.add_argument("--sizes", action="store_true",
+                   help="show the download size at every quality (a playlist: every video, plus totals) "
+                        "without downloading anything; with -p, -r and -q/-a picking the per-video column")
     p.add_argument("-i", "--interactive", action="store_true",
                    help="force the interactive menu")
     p.add_argument("--web", action="store_true",
@@ -2619,6 +2821,12 @@ def main():
         parser.error("--port must be between 1 and 65535")
     if args.lan_timeout is not None and args.lan_timeout < 0:
         parser.error("--lan-timeout can't be negative")
+    if args.sizes:
+        if args.web or args.search is not None or args.interactive:
+            parser.error("--sizes can't be combined with --web, -s or -i")
+        if not args.url:
+            parser.error("--sizes needs a link")
+        sys.exit(sizes_main(args))
     if args.web:
         if args.url or args.search is not None or args.interactive:
             parser.error("--web can't be combined with a link, -s or -i")

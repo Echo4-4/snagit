@@ -28,6 +28,8 @@ snagit                       interactive menu
 snagit "URL" -q 720          single video
 snagit "URL" -p -r 1-5       playlist, items 1-5
 snagit "URL" -a              MP3
+snagit "URL" --sizes         how big one video is at every quality
+snagit "URL" -p --sizes      how big every video in a playlist is, plus totals
 snagit -s TEXT               search YouTube and watch
 snagit -s song name -a -f    play the top result as audio only
 snagit --web                 web interface
@@ -47,6 +49,7 @@ Run `snagit -h` for all flags.
 | `-a`, `--audio` | Download as MP3. With `-s`, play audio only |
 | `-r RANGE` | Playlist items to get, e.g. `1-5,8,10-12` (needs `-p`) |
 | `-o DIR` | Output folder |
+| `--sizes` | Show download sizes without downloading: one video at every quality, or with `-p` every playlist video (at `-q`, or MP3 with `-a`) plus totals for every quality. `-r` limits the playlist |
 | `-v` | Show full yt-dlp output instead of the clean progress bar |
 | `-s TEXT` | Search YouTube |
 | `-f`, `--first` | With `-s`: skip the list and play the top result |
@@ -96,6 +99,19 @@ Downloads run in the terminal with the usual progress bar, one job at a time. Ex
 
 Big playlists load 100 videos at a time. "Select all" still selects the whole playlist.
 
+### Download sizes
+
+SnagIt can tell you how big a download will be before you start it. Nothing is downloaded to find out.
+
+* **Single video:** the card shows the size at 360p, 480p, 720p, 1080p and MP3 as soon as you paste the link. On search results, press **Sizes** on a card.
+* **Playlist:** press **Get sizes**. Each ticked video gets its size at the quality you picked, and the total of everything ticked is shown above the list. With nothing ticked, it sizes the loaded list. Changing the quality, or ticking and unticking videos, updates the total instantly. Press the button again (it says **Stop**) to cancel.
+* **Queue:** each item shows its size at the quality chosen next to **Download all**, with the total above the list. **Get sizes** fills in whatever isn't known yet. Sizes already looked up on the Home page are reused.
+* **Finished downloads:** the progress list on the Queue page shows the size of each saved file and the total saved so far.
+
+A leading `~` means the size is an estimate (YouTube didn't give an exact one, or it's an MP3, which is worked out from its 192 kbps bitrate). If a video has no file at the quality you picked, SnagIt shows what yt-dlp would download instead, like `1080p (720p)`. A video that can't be looked up (private, removed) shows `n/a`. Live streams have no fixed size.
+
+Looking up a video takes a second or two, so sizes are fetched two at a time and remembered for a few hours. A big playlist takes a minute or two.
+
 ### Themes
 
 Press **Theme** at the top right: Light, Dark, Dracula, Catppuccin Mocha, Catppuccin Latte, Nord, Tokyo Night, Gruvbox, Rosé Pine and Terminal. Your pick is remembered in the browser. With no pick it follows your system's light or dark mode.
@@ -113,8 +129,8 @@ The web interface is one scrolling page. The top nav jumps to each section, and 
 
 | Section | What it does |
 | --- | --- |
-| Home | The one box, search results, playlist checklist, and video cards with Watch, Audio, Download, MP3 and + Queue. Long playlists scroll inside their own box and load more as you reach the bottom |
-| Queue | A list you build with + Queue or Add selected to queue. Remove single items, Clear list, or press Download all to send them to the terminal one after another. Below it, live progress for every job: current video, percent, speed, ETA, and done or failed. You can remove jobs that haven't started |
+| Home | The one box, search results, playlist checklist (with sizes and a total), and video cards with sizes, Watch, Audio, Download, MP3 and + Queue. Long playlists scroll inside their own box and load more as you reach the bottom |
+| Queue | A list you build with + Queue or Add selected to queue, with the size of each item and the total. Remove single items, Clear list, or press Download all to send them to the terminal one after another. Below it, live progress for every job: current video, percent, speed, ETA, and done or failed. You can remove jobs that haven't started |
 | Downloads | Finished files from your output folder. Play them in the page, or press Save to download a copy. Has a filter box and "Play all audio". Seeking works |
 | Requirements | The `[ALRIGHT]`/`[JACK]` list with versions. Buttons: Update yt-dlp and Install Deno (both run in the terminal), and Test, which resolves a short video and reports the result |
 | Settings | Choose whether Watch and Audio play in the browser page or in VLC/mpv on the computer. Saved in your config file |

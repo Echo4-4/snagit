@@ -89,6 +89,9 @@ button.pri{background:var(--acc);border-color:var(--acc);color:var(--on);font-we
 .tools{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.6rem 0;padding:.5rem 0}.tools .grow{flex:1;min-width:8rem}
 .pl{display:flex;gap:.6rem;align-items:center;padding:.35rem .4rem;border-bottom:1px solid var(--line);user-select:none;cursor:pointer}.pl:hover{background:var(--sf)}
 .pl img{width:80px;height:45px;object-fit:cover;border-radius:4px;flex:none;background:var(--line)}.pl .n{width:2.6rem;text-align:right;color:var(--mut);flex:none;font-variant-numeric:tabular-nums}.pl .t{flex:1;min-width:0;overflow-wrap:anywhere}.pl .d{color:var(--mut);flex:none}
+.sz{flex:none;min-width:5.4rem;text-align:right;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+.sizes{display:flex;flex-wrap:wrap;gap:.1rem .9rem;margin-top:.15rem}.sizes span{white-space:nowrap}.sizes b{color:var(--fg);font-weight:600}
+.tot{margin:.1rem 0 .7rem}.tot b{color:var(--fg)}
 .job{padding:.8rem;margin:.5rem 0;background:var(--sf);border:1px solid var(--line);border-radius:12px}
 .vnow{font-weight:600;margin:.55rem 0 0;overflow-wrap:anywhere}
 .vlog{margin-top:.5rem;max-height:13rem;overflow-y:auto;overscroll-behavior:contain;font:.78rem/1.5 var(--mono);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:.45rem .6rem;scrollbar-width:thin;scrollbar-color:var(--acc) transparent}
@@ -163,7 +166,8 @@ fieldset{border:1px solid var(--line);border-radius:12px;display:grid;gap:.6rem}
 <section id="s-queue" data-v="queue" class="sec"><div class="wrap"><h2>Queue</h2>
 <p class="muted small">Press <b>+ Queue</b> on a video, or <b>Add selected to queue</b> on a playlist, to keep it here. Nothing downloads until you press <b>Download all</b>.</p>
 <div class="row"><h3 id="dqn">Ready to download</h3><span class="grow"></span>
-<select id="dqq" aria-label="Quality for Download all"></select><button id="dqgo" class="pri" type="button">Download all</button><button id="dqclear" type="button">Clear list</button></div>
+<select id="dqq" aria-label="Quality for Download all"></select><button id="dqsz" type="button" title="Look up how big each download will be">Get sizes</button><button id="dqgo" class="pri" type="button">Download all</button><button id="dqclear" type="button">Clear list</button></div>
+<p id="dqtot" class="muted small tot"></p>
 <div id="dq"></div>
 <h3 class="gap">Downloads</h3>
 <p class="muted small">One download runs at a time, in the terminal where <code>snagit --web</code> is running. Closing this tab does not stop anything. Ctrl+C in the terminal cancels the current job.</p>
@@ -229,6 +233,51 @@ const fmtSize = n => { for (const u of ["B", "KB", "MB", "GB"]) { if (n < 1024 |
 const thumb = id => "https://i.ytimg.com/vi/" + encodeURIComponent(id) + "/mqdefault.jpg";
 const encPath = p => p.split("/").map(encodeURIComponent).join("/");
 
+// ---------- download sizes (looked up once per video, for every quality, then reused everywhere) ----------
+const SZ = new Map(), SZP = new Map(), SZE = new Map();   // video url -> result | request in flight | error text
+const SZQ = ["360", "480", "720", "1080", "mp3"], qName = q => q === "mp3" ? "MP3" : q + "p";
+const vurl = it => it.url || "https://www.youtube.com/watch?v=" + encodeURIComponent(it.id);
+const sizeOf = (it, q) => { const r = it && SZ.get(vurl(it)); return r ? r.sizes[q] : null; };
+const fmtSz = s => !s ? "" : s.b == null ? "?" : (s.a ? "~" : "") + fmtSize(s.b);   // ~ means an estimate
+const szText = (it, q) => { const s = sizeOf(it, q); return s ? fmtSz(s) : SZE.has(vurl(it)) ? "n/a" : ""; };   // n/a = the lookup failed
+function getSizes(it) {
+  const u = vurl(it);
+  if (SZ.has(u)) return Promise.resolve(SZ.get(u));
+  if (!SZP.has(u)) SZP.set(u, api("/api/sizes?url=" + encodeURIComponent(u))
+    .then(r => { SZ.set(u, r); SZE.delete(u); return r; }, e => { SZE.set(u, e.message); throw e; })
+    .finally(() => SZP.delete(u)));
+  return SZP.get(u);
+}
+function sizeTotal(items, q, n) {
+  let b = 0, known = 0, est = false;
+  for (const it of items) { const s = sizeOf(it, q); if (s && s.b != null) { b += s.b; known++; est = est || s.a; } }
+  return known ? (est ? "~" : "") + fmtSize(b) + (known < n ? ` (${known} of ${n} sized)` : "") : "";
+}
+// look up many videos, two at a time (gently, so YouTube doesn't flag it); stopped() lets the user cancel
+async function sizeAll(items, tick, stopped) {
+  for (const it of items) SZE.delete(vurl(it));
+  const todo = items.filter(it => !SZ.has(vurl(it)));
+  let k = 0, done = 0;
+  const work = async () => { while (k < todo.length && !stopped()) { const it = todo[k++]; try { await getSizes(it); } catch (e) {} tick(++done, todo.length); } };
+  await Promise.all([work(), work()]);
+  const bad = items.filter(it => SZE.has(vurl(it))).length;
+  if (bad) toast(`${bad} video${bad > 1 ? "s" : ""} couldn't be sized (private or unavailable).`, true);
+}
+// one video at every quality: 360p 480p 720p 1080p MP3
+function sizeBox(it) {
+  const box = h("div", { class: "sizes small muted" });
+  const paint = () => { const r = SZ.get(vurl(it));
+    box.replaceChildren(...SZQ.map(q => { const s = r.sizes[q], alt = q !== "mp3" && s.h && String(s.h) !== q;
+      return h("span", { title: alt ? `No ${q}p for this video, so a ${q}p download gives ${s.h}p` : "" },
+        h("b", {}, qName(q)), alt ? ` (${s.h}p) ` : " ", fmtSz(s)); })); };
+  const load = async () => {
+    if (SZ.has(vurl(it))) return paint();
+    box.textContent = "Checking sizes...";
+    try { await getSizes(it); paint(); } catch (e) { box.replaceChildren(h("span", { class: "err" }, "Couldn't get sizes: " + e.message)); }
+  };
+  return { el: box, load };
+}
+
 // ---------- sections (one scrolling page) ----------
 const mark = v => { for (const b of $$("#nav button")) b.classList.toggle("on", b.dataset.view === v); };
 const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -251,7 +300,7 @@ async function go(text) {
     if (my !== seq) return;
     if (d.kind === "search") renderSearch(d);
     else if (d.kind === "playlist") renderPlaylist(d);
-    else out.replaceChildren(card(d.item));
+    else out.replaceChildren(card(d.item, !d.item.live));   // a single video shows its sizes right away
   } catch (e) { if (my === seq) out.replaceChildren(h("p", { class: "err" }, e.message)); }
 }
 $("#go").addEventListener("click", () => go($("#box").value));
@@ -278,16 +327,19 @@ async function queueDownload(body, label) {
   catch (e) { toast(e.message, true); }
 }
 const dlVideo = (it, q) => queueDownload({ kind: "video", url: it.url, quality: q, title: it.title }, it.title);
-function card(it) {
-  const meta = [it.channel, it.live ? "LIVE" : fmtDur(it.duration), fmtViews(it.views)].filter(Boolean).join(" | ");
+function card(it, auto) {
+  const sz = sizeBox(it), meta = [it.channel, it.live ? "LIVE" : fmtDur(it.duration), fmtViews(it.views)].filter(Boolean).join(" | ");
   const b = (t, f, title) => h("button", { onclick: f, title }, t);
-  return h("article", { class: "card" },
+  const el = h("article", { class: "card" },
     h("img", { src: thumb(it.id), alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: e => e.target.style.visibility = "hidden" }),
-    h("div", { class: "info" }, h("h3", {}, it.title), h("div", { class: "muted small" }, meta),
+    h("div", { class: "info" }, h("h3", {}, it.title), h("div", { class: "muted small" }, meta), sz.el,
       h("div", { class: "btns" },
         b("Watch", () => play(it, false)), b("Audio", () => play(it, true)),
         b("Download", () => dlVideo(it, $("#q").value)), b("MP3", () => dlVideo(it, "mp3")),
+        b("Sizes", sz.load, "Show the download size at every quality"),
         b("+ Queue", () => addDQ(it), "Add to the download queue"))));
+  if (auto) sz.load();
+  return el;
 }
 function renderSearch(d) {
   const out = $("#out"), list = h("div", { class: "grid" }), more = h("button", {}, "Load more");
@@ -321,11 +373,30 @@ function renderPlaylist(d) {
   const qsel = h("select", {}, ...[...S.quals, "mp3"].map(q => h("option", { value: q }, q === "mp3" ? "MP3 (audio)" : q + "p")));
   qsel.value = $("#q").value;
   const cnt = h("strong", {}, "0 selected"), rng = h("input", { type: "text", class: "grow", placeholder: "Range, e.g. 1-5,8,10-12" });
-  const boxes = new Map(), got = new Map();
-  const upd = () => { cnt.textContent = pl.all && !pl.total && pl.more ? "All selected" : pl.sel.size + " selected"; };
+  const boxes = new Map(), got = new Map(), szs = new Map(), tot = h("div", { class: "muted small tot" });
+  const picked = () => [...got.values()].filter(it => pl.sel.has(it.index));
+  const paintSz = () => {
+    const q = qsel.value, sel = picked(), n = pl.all && !pl.total && pl.more ? sel.length : pl.sel.size;
+    for (const [i, el] of szs) { el.textContent = szText(got.get(i), q); el.title = SZE.get(vurl(got.get(i))) || ""; }
+    const t = sizeTotal(sel, q, n);
+    tot.replaceChildren(!n ? "Tick videos, then press Get sizes to see how much they will download."
+      : t ? h("span", {}, `Total for ${n} selected at ${qName(q)}: `, h("b", {}, t)) : "No sizes yet. Press Get sizes.");
+  };
+  const upd = () => { cnt.textContent = pl.all && !pl.total && pl.more ? "All selected" : pl.sel.size + " selected"; paintSz(); };
+  qsel.addEventListener("change", paintSz);
+  let sizing = false;
+  const sizeBtn = h("button", { title: "Look up each video's size (the ticked ones, or the whole loaded list if none are ticked)", onclick: async () => {
+    if (sizing) { sizing = false; return; }                                     // pressing it again stops
+    const items = pl.sel.size ? picked() : [...got.values()];
+    if (!items.length) return toast("Nothing loaded yet.", true);
+    sizing = true; sizeBtn.textContent = "Stop";
+    await sizeAll(items, (d, n) => { sizeBtn.textContent = `Stop (${d}/${n})`; paintSz(); }, () => !sizing);
+    sizing = false; sizeBtn.textContent = "Get sizes"; paintSz();
+  } }, "Get sizes");
   const sync = () => { for (const [i, cb] of boxes) cb.checked = pl.sel.has(i); upd(); };
   const rows = items => items.forEach(it => {
     got.set(it.index, it);
+    const sz = h("span", { class: "sz" }, szText(it, qsel.value)); szs.set(it.index, sz);
     const cb = h("input", { type: "checkbox" }); cb.checked = pl.sel.has(it.index); boxes.set(it.index, cb);
     cb.addEventListener("click", ev => {
       pl.all = false;
@@ -336,7 +407,7 @@ function renderPlaylist(d) {
     });
     list.append(h("label", { class: "pl" }, cb, h("span", { class: "n" }, it.index),
       h("img", { src: thumb(it.id), alt: "", loading: "lazy", referrerpolicy: "no-referrer", onerror: e => e.target.style.visibility = "hidden" }),
-      h("span", { class: "t" }, it.title), h("span", { class: "d" }, fmtDur(it.duration))));
+      h("span", { class: "t" }, it.title), h("span", { class: "d" }, fmtDur(it.duration)), sz));
     pl.next = it.index + 1;
   });
   const selectAll = () => {
@@ -382,8 +453,8 @@ function renderPlaylist(d) {
     h("h2", {}, d.title), h("p", { class: "muted small" }, (pl.total ? pl.total + " videos" : "Playlist") + ". Shift-click selects a range."),
     h("div", { class: "tools" }, qsel, h("button", { onclick: selectAll }, "Select all"),
       h("button", { onclick: () => { pl.sel = new Set(); pl.all = false; sync(); } }, "Select none"),
-      rng, h("button", { onclick: apply }, "Tick range"), cnt, addBtn, dlBtn),
-    list, moreBtn);
+      rng, h("button", { onclick: apply }, "Tick range"), cnt, sizeBtn, addBtn, dlBtn),
+    tot, list, moreBtn);
   rows(d.items); moreBtn.hidden = !pl.more; upd();
 }
 
@@ -407,7 +478,7 @@ function updateJobCard(c, j) {
   c.title.textContent = `#${j.id} ${j.label}`;
   c.pill.textContent = j.status;
   c.rm.hidden = j.status !== "queued";
-  c.count.textContent = [j.done ? `${j.done} saved` : "", j.failed ? `${j.failed} failed` : "", j.n > 1 ? `of ${j.n}` : ""].filter(Boolean).join(" · ");
+  c.count.textContent = [j.done ? `${j.done} saved` : "", j.failed ? `${j.failed} failed` : "", j.n > 1 ? `of ${j.n}` : "", j.bytes ? fmtSize(j.bytes) : ""].filter(Boolean).join(" · ");
   // what is downloading right now: the video itself, not the playlist
   c.now.hidden = !(run && j.title);
   c.now.textContent = (j.idx && j.n ? `[${j.idx}/${j.n}] ` : "") + (j.title || "");
@@ -422,9 +493,9 @@ function updateJobCard(c, j) {
   if (sig === c.sig) return;
   c.sig = sig;
   const stick = c.log.scrollTop + c.log.clientHeight >= c.log.scrollHeight - 24;
-  c.log.replaceChildren(...vids.map(([i, t, st, e]) => h("div", {},
+  c.log.replaceChildren(...vids.map(([i, t, st, e, z]) => h("div", {},
     h("div", { class: "vt" }, (i ? `[${i}${j.n ? "/" + j.n : ""}] ` : "") + t),
-    h("div", { class: "vs " + st }, st === "ok" ? "✓ Saved" : st === "bad" ? "✗ " + e : "…"))));
+    h("div", { class: "vs " + st }, st === "ok" ? "✓ Saved" + (z ? " · " + fmtSize(z) : "") : st === "bad" ? "✗ " + e : "…"))));
   if (stick) c.log.scrollTop = c.log.scrollHeight;
 }
 function renderJobs() {
@@ -445,7 +516,7 @@ function setBadge() {
   badge.hidden = !n; badge.textContent = n;
 }
 // ---------- the download queue: a list you build, then send with Download all ----------
-const DQ = { items: [] };
+const DQ = { items: [], sizing: false };
 try { DQ.items = JSON.parse(localStorage.getItem("snagit_dq") || "[]").filter(t => t && t.url && t.title); } catch (e) {}
 const saveDQ = () => { try { localStorage.setItem("snagit_dq", JSON.stringify(DQ.items)); } catch (e) {} };
 function addDQ(list) {
@@ -462,14 +533,24 @@ function addDQ(list) {
 function renderDQ() {
   const n = DQ.items.length;
   $("#dqn").textContent = n ? `Ready to download (${n})` : "Ready to download";
-  $("#dqgo").disabled = !n; $("#dqclear").disabled = !n;
+  $("#dqgo").disabled = !n; $("#dqclear").disabled = !n; $("#dqsz").disabled = !n || DQ.sizing;
+  const q = $("#dqq").value, total = sizeTotal(DQ.items, q, n);
+  $("#dqtot").replaceChildren(!n ? "" : total ? h("span", {}, `Total for ${n} at ${qName(q)}: `, h("b", {}, total))
+    : "Press Get sizes to see how much this will download.");
   $("#dq").replaceChildren(n ? h("div", { class: "scroll" }, ...DQ.items.map((t, i) => h("div", { class: "dqi" },
     h("span", { class: "n" }, i + 1), h("span", { class: "t" }, t.title), h("span", { class: "d" }, fmtDur(t.duration)),
+    h("span", { class: "sz", title: SZE.get(vurl(t)) || "" }, szText(t, q)),
     h("button", { type: "button", "aria-label": "Remove " + t.title, onclick: () => { DQ.items.splice(i, 1); saveDQ(); renderDQ(); } }, "Remove"))))
     : h("p", { class: "muted small" }, "Nothing here yet."));
   setBadge();
 }
 $("#dqclear").addEventListener("click", () => { DQ.items = []; saveDQ(); renderDQ(); });
+$("#dqq").addEventListener("change", renderDQ);
+$("#dqsz").addEventListener("click", async () => {
+  const btn = $("#dqsz"); DQ.sizing = true; btn.disabled = true;
+  await sizeAll(DQ.items.slice(), (d, n) => { btn.textContent = `Sizing ${d}/${n}...`; renderDQ(); }, () => false);
+  DQ.sizing = false; btn.textContent = "Get sizes"; renderDQ();
+});
 $("#dqgo").addEventListener("click", async () => {
   const q = $("#dqq").value, btn = $("#dqgo"); let ok = 0, fail = "";
   btn.disabled = true;
